@@ -16,7 +16,8 @@ public record Message(
         List<Preview> previews,
         Optional<StoryReply> storyReply,
         List<TextStyle> textStyles,
-        boolean urgent
+        boolean urgent,
+        Optional<Long> timestamp
 ) {
 
     public record AttachmentDimensions(int width, int height) {}
@@ -29,7 +30,8 @@ public record Message(
             String message,
             List<Mention> mentions,
             List<TextStyle> textStyles,
-            List<Attachment> attachments
+            List<Attachment> attachments,
+            Optional<GroupId> groupId
     ) {
 
         public record Attachment(String contentType, String filename, String preview) {}

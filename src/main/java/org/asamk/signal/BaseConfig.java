@@ -10,7 +10,7 @@ public class BaseConfig {
     }
 
     public static String getDefaultUserAgent() {
-        return "Signal-Android/8.31.1 " + getSignalCliUserAgentSuffix();
+        return "Signal-Android/8.35.1 " + getSignalCliUserAgentSuffix();
     }
 
     /**

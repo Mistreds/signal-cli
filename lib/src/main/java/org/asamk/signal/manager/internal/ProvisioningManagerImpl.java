@@ -99,11 +99,9 @@ public class ProvisioningManagerImpl implements ProvisioningManager, Closeable {
         this.newManagerListener = newManagerListener;
         this.accountsStore = accountsStore;
 
-        final IdentityKeyPair tempIdentityKey = KeyUtils.generateIdentityKeyPair();
         password = KeyUtils.createPassword();
 
         socketHandle = ProvisioningSocket.Companion.start(new ProvisioningSocket.Mode.Link(false),
-                tempIdentityKey,
                 serviceEnvironmentConfig.signalServiceConfiguration(),
                 (id, t) -> {
                     urlFuture.completeExceptionally(t);
@@ -116,8 +114,7 @@ public class ProvisioningManagerImpl implements ProvisioningManager, Closeable {
     public URI getDeviceLinkUri() throws TimeoutException, IOException {
         try {
             var url = urlFuture.get(30, TimeUnit.SECONDS);
-            // Mode.Link(false) does not advertise any capabilities itself.
-            return new URI(url + "&capabilities=nopni");
+            return new URI(url);
         } catch (java.util.concurrent.TimeoutException e) {
             throw new TimeoutException("Timed out waiting for provisioning URL");
         } catch (InterruptedException e) {

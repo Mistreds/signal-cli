@@ -6,6 +6,37 @@
 
 - Include contact/profile names for group members in `listGroups` JSON output
 
+## [0.14.11] - 2026-12-07
+
+### Added
+
+- Add `--quote-group-id` for private replies to messages in groups
+- Include `isUnidentifiedSender` in receive JSON
+
+### Improved
+
+- Accept account ACIs without dashes
+
+### Fixed
+
+- Fix missed SSE events received before the first client connects
+- Fix sending typing indicators when they are disabled
+- Fix updating the username of the self recipient
+- Fix SQLite storage transaction issues
+
+## [0.14.10] - 2026-11-07
+
+### Added
+
+- Add `--tls-proxy` to connect through a Signal TLS proxy
+- Include profile badges (e.g. donor badges) in `listContacts` output
+- `send --timestamp` to set the timestamp of the sent message instead of using the current time
+
+### Fixed
+
+- Fix accepting group invitations addressed to a phone number identifier (PNI)
+- Fix attachment downloads for message edits received from linked devices
+
 ## [0.14.9] - 2026-10-07
 
 ### Added

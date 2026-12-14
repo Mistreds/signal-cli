@@ -11,9 +11,12 @@ import org.signal.libsignal.zkgroup.profiles.ClientZkProfileOperations;
 import org.signal.network.api.AccountApiV2;
 import org.signal.network.api.AttachmentApi;
 import org.signal.network.api.CallingApi;
+import org.signal.network.api.CdnApi;
 import org.signal.network.api.CdsApi;
 import org.signal.network.api.CertificateApi;
+import org.signal.network.api.KeysApiV2;
 import org.signal.network.api.LinkDeviceApi;
+import org.signal.network.api.ProfileApi;
 import org.signal.network.api.RateLimitChallengeApi;
 import org.signal.network.api.UsernameApi;
 import org.signal.network.rest.SignalRestClient;
@@ -34,7 +37,6 @@ import org.whispersystems.signalservice.api.groupsv2.GroupsV2Operations;
 import org.whispersystems.signalservice.api.keys.KeysApi;
 import org.whispersystems.signalservice.api.keys.PreKeyRepository;
 import org.whispersystems.signalservice.api.message.MessageApi;
-import org.whispersystems.signalservice.api.profiles.ProfileApi;
 import org.whispersystems.signalservice.api.push.ServiceIdType;
 import org.whispersystems.signalservice.api.push.SignalServiceAddress;
 import org.whispersystems.signalservice.api.registration.RegistrationApi;
@@ -87,10 +89,12 @@ public class SignalDependencies {
     private CallingApi callingApi;
     private MessageApi messageApi;
     private KeysApi keysApi;
+    private KeysApiV2 keysApiV2;
     private GroupsV2Operations groupsV2Operations;
     private ClientZkOperations clientZkOperations;
     private ProfileService profileService;
     private ProfileApi profileApi;
+    private CdnApi cdnApi;
     private CdnService cdnService;
     private PreKeyRepository preKeyRepository;
     private SignalRestClient signalRestClient;
@@ -176,6 +180,15 @@ public class SignalDependencies {
     }
 
     private void setSignalNetworkProxy(Network libSignalNetwork) {
+        final var tlsProxy = serviceEnvironmentConfig.signalServiceConfiguration().getSignalProxy();
+        if (tlsProxy.isPresent()) {
+            try {
+                libSignalNetwork.setProxy(tlsProxy.get().getHost(), tlsProxy.get().getPort());
+            } catch (IOException e) {
+                logger.warn("Failed to set Signal TLS proxy", e);
+            }
+            return;
+        }
         final var proxy = Utils.getHttpsProxy();
         if (proxy.address() instanceof InetSocketAddress addr) {
             switch (proxy.type()) {
@@ -204,6 +217,7 @@ public class SignalDependencies {
                 () -> accountManager = new SignalServiceAccountManager(getAuthenticatedSignalWebSocket(),
                         getAccountApi(),
                         getPushServiceSocket(),
+                        getCdnService(),
                         getGroupsV2Operations()));
     }
 
@@ -271,7 +285,7 @@ public class SignalDependencies {
 
     public AttachmentApi getAttachmentApi() {
         return getOrCreate(() -> attachmentApi,
-                () -> attachmentApi = new AttachmentApi(getAuthenticatedSignalWebSocket(), getPushServiceSocket()));
+                () -> attachmentApi = new AttachmentApi(getAuthenticatedSignalWebSocket()));
     }
 
     public CallingApi getCallingApi() {
@@ -290,6 +304,11 @@ public class SignalDependencies {
     public KeysApi getKeysApi() {
         return getOrCreate(() -> keysApi,
                 () -> keysApi = new KeysApi(getAuthenticatedSignalWebSocket(), getUnauthenticatedSignalWebSocket()));
+    }
+
+    public KeysApiV2 getKeysApiV2() {
+        return getOrCreate(() -> keysApiV2,
+                () -> keysApiV2 = new KeysApiV2(getAuthenticatedSignalWebSocket(), getUnauthenticatedSignalWebSocket()));
     }
 
     public GroupsV2Operations getGroupsV2Operations() {
@@ -353,7 +372,7 @@ public class SignalDependencies {
 
     public CdnService getCdnService() {
         return getOrCreate(() -> cdnService,
-                () -> cdnService = new CdnService(getSignalRestClient(), getAttachmentApi()));
+                () -> cdnService = new CdnService(getCdnApi(), getAttachmentApi(), () -> null));
     }
 
     public PreKeyRepository getPreKeyRepository() {
@@ -378,7 +397,8 @@ public class SignalDependencies {
                         ServiceConfig.MAX_ENVELOPE_SIZE,
                         ServiceConfig.MAX_INCREMENTAL_MACS_PER_ENVELOPE,
                         () -> true,
-                        getPreKeyRepository()));
+                        getPreKeyRepository(),
+                        getCdnService()));
     }
 
     public List<SecureValueRecovery> getSecureValueRecovery() {
@@ -393,8 +413,12 @@ public class SignalDependencies {
         return getOrCreate(() -> profileApi,
                 () -> profileApi = new ProfileApi(getAuthenticatedSignalWebSocket(),
                         getUnauthenticatedSignalWebSocket(),
-                        getPushServiceSocket(),
+                        getCdnApi(),
                         getClientZkProfileOperations()));
+    }
+
+    public CdnApi getCdnApi() {
+        return getOrCreate(() -> cdnApi, () -> cdnApi = new CdnApi(getSignalRestClient()));
     }
 
     public ProfileService getProfileService() {

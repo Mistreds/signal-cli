@@ -153,6 +153,7 @@ import java.util.stream.Stream;
 
 import io.reactivex.rxjava3.disposables.CompositeDisposable;
 import io.reactivex.rxjava3.schedulers.Schedulers;
+import okio.ByteString;
 import okio.Utf8;
 
 import static org.asamk.signal.manager.config.ServiceConfig.MAX_MESSAGE_SIZE_BYTES;
@@ -174,6 +175,9 @@ public class ManagerImpl implements Manager {
     private boolean isReceivingSynchronous;
     private final Set<ReceiveMessageHandler> weakHandlers = new HashSet<>();
     private final Set<ReceiveMessageHandler> messageHandlers = new HashSet<>();
+    // The last handler while its removal stops the receive thread: it still gets the envelope the thread is
+    // handling, but doesn't keep the thread receiving.
+    private final Set<ReceiveMessageHandler> drainingHandlers = new HashSet<>();
     private final List<Runnable> closedListeners = new ArrayList<>();
     private final List<Runnable> addressChangedListeners = new ArrayList<>();
     private final CompositeDisposable disposable = new CompositeDisposable();
@@ -692,7 +696,7 @@ public class ManagerImpl implements Manager {
             Set<RecipientIdentifier> recipients,
             boolean notifySelf
     ) throws IOException, NotAGroupMemberException, GroupNotFoundException, GroupSendingNotAllowedException {
-        return sendMessage(messageBuilder, recipients, notifySelf, Optional.empty(), true);
+        return sendMessage(messageBuilder, recipients, notifySelf, Optional.empty(), Optional.empty(), true);
     }
 
     private SendMessageResults sendMessage(
@@ -700,10 +704,11 @@ public class ManagerImpl implements Manager {
             Set<RecipientIdentifier> recipients,
             boolean notifySelf,
             Optional<Long> editTargetTimestamp,
+            Optional<Long> messageTimestamp,
             boolean urgent
     ) throws IOException, NotAGroupMemberException, GroupNotFoundException, GroupSendingNotAllowedException {
         var results = new HashMap<RecipientIdentifier, List<SendMessageResult>>();
-        long timestamp = getNextMessageTimestamp();
+        long timestamp = messageTimestamp.orElseGet(this::getNextMessageTimestamp);
         messageBuilder.withTimestamp(timestamp);
         for (final var recipient : recipients) {
             if (recipient instanceof RecipientIdentifier.NoteToSelf || (
@@ -744,6 +749,9 @@ public class ManagerImpl implements Manager {
     ) throws IOException, NotAGroupMemberException, GroupNotFoundException, GroupSendingNotAllowedException {
         var results = new HashMap<RecipientIdentifier, List<SendMessageResult>>();
         final var timestamp = getNextMessageTimestamp();
+        if (Boolean.FALSE.equals(account.getConfigurationStore().getTypingIndicators())) {
+            return new SendMessageResults(timestamp, results);
+        }
         for (var recipient : recipients) {
             if (recipient instanceof RecipientIdentifier.Single single) {
                 final var message = new SignalServiceTypingMessage(action, timestamp, Optional.empty());
@@ -833,7 +841,12 @@ public class ManagerImpl implements Manager {
         }
         final var messageBuilder = SignalServiceDataMessage.newBuilder();
         applyMessage(messageBuilder, message);
-        return sendMessage(messageBuilder, recipients, notifySelf, Optional.empty(), message.urgent());
+        return sendMessage(messageBuilder,
+                recipients,
+                notifySelf,
+                Optional.empty(),
+                message.timestamp(),
+                message.urgent());
     }
 
     @Override
@@ -842,9 +855,17 @@ public class ManagerImpl implements Manager {
             Set<RecipientIdentifier> recipients,
             long editTargetTimestamp
     ) throws IOException, AttachmentInvalidException, NotAGroupMemberException, GroupNotFoundException, GroupSendingNotAllowedException, UnregisteredRecipientException, InvalidStickerException {
+        if (message.timestamp().isPresent()) {
+            throw new IllegalArgumentException("A message timestamp cannot be combined with editing a message");
+        }
         final var messageBuilder = SignalServiceDataMessage.newBuilder();
         applyMessage(messageBuilder, message);
-        return sendMessage(messageBuilder, recipients, false, Optional.of(editTargetTimestamp), message.urgent());
+        return sendMessage(messageBuilder,
+                recipients,
+                false,
+                Optional.of(editTargetTimestamp),
+                Optional.empty(),
+                message.urgent());
     }
 
     @Override
@@ -1000,7 +1021,8 @@ public class ManagerImpl implements Manager {
                     quotedAttachments,
                     resolveMentions(quote.mentions()),
                     SignalServiceDataMessage.Quote.Type.NORMAL,
-                    quote.textStyles().stream().map(TextStyle::toBodyRange).toList()));
+                    quote.textStyles().stream().map(TextStyle::toBodyRange).toList(),
+                    quote.groupId().map(groupId -> ByteString.of(groupId.serialize())).orElse(null)));
         }
         if (message.sticker().isPresent()) {
             final var sticker = message.sticker().get();
@@ -1510,15 +1532,18 @@ public class ManagerImpl implements Manager {
     private static final AtomicInteger threadNumber = new AtomicInteger(0);
 
     private void startReceiveThreadIfRequired() {
-        if (receiveThread != null || isReceivingSynchronous) {
+        if (isReceiveThreadAlive() || isReceivingSynchronous) {
             return;
         }
+        context.getReceiveHelper().clearStopRequest();
         receiveThread = Thread.ofPlatform().name("receive-" + threadNumber.getAndIncrement()).start(() -> {
             logger.debug("Starting receiving messages");
             context.getReceiveHelper().receiveMessagesContinuously(this::passReceivedMessageToHandlers);
             logger.debug("Finished receiving messages");
             synchronized (messageHandlers) {
-                receiveThread = null;
+                if (receiveThread == Thread.currentThread()) {
+                    receiveThread = null;
+                }
 
                 // Check if in the meantime another handler has been registered
                 if (!messageHandlers.isEmpty()) {
@@ -1529,9 +1554,16 @@ public class ManagerImpl implements Manager {
         });
     }
 
+    private boolean isReceiveThreadAlive() {
+        // The receive thread clears receiveThread itself when it has finished, so it stays set while the thread is
+        // still stopping and no second receive thread can be started in the meantime.
+        // A receive thread that died from an uncaught exception never clears it.
+        return receiveThread != null && receiveThread.isAlive();
+    }
+
     private void passReceivedMessageToHandlers(MessageEnvelope envelope, Throwable e) {
         synchronized (messageHandlers) {
-            Stream.concat(messageHandlers.stream(), weakHandlers.stream()).forEach(h -> {
+            Stream.of(messageHandlers, weakHandlers, drainingHandlers).flatMap(Set::stream).forEach(h -> {
                 try {
                     h.handleMessage(envelope, e);
                 } catch (Throwable ex) {
@@ -1546,15 +1578,26 @@ public class ManagerImpl implements Manager {
         final Thread thread;
         synchronized (messageHandlers) {
             weakHandlers.remove(handler);
-            messageHandlers.remove(handler);
+            final var removed = messageHandlers.remove(handler);
             if (!messageHandlers.isEmpty() || receiveThread == null || isReceivingSynchronous) {
                 return;
             }
             thread = receiveThread;
-            receiveThread = null;
+            // The receive thread may be handling an envelope that is already cached and acknowledged to the server,
+            // and the cache drops it once it's handled. So the last handler keeps getting envelopes until the thread
+            // has stopped, otherwise that envelope would reach no handler and be lost.
+            if (removed) {
+                drainingHandlers.add(handler);
+            }
         }
 
-        stopReceiveThread(thread);
+        try {
+            stopReceiveThread(thread);
+        } finally {
+            synchronized (messageHandlers) {
+                drainingHandlers.remove(handler);
+            }
+        }
     }
 
     private void stopReceiveThread(final Thread thread) {
@@ -1607,11 +1650,12 @@ public class ManagerImpl implements Manager {
             ReceiveMessageHandler handler
     ) throws IOException, AlreadyReceivingException {
         synchronized (messageHandlers) {
-            if (isReceiving()) {
+            if (isReceiving() || isReceiveThreadAlive()) {
                 throw new AlreadyReceivingException("Already receiving message.");
             }
             isReceivingSynchronous = true;
             receiveThread = Thread.currentThread();
+            context.getReceiveHelper().clearStopRequest();
         }
         try {
             context.getReceiveHelper().receiveMessages(timeout, maxMessages, (envelope, e) -> {
@@ -2036,7 +2080,6 @@ public class ManagerImpl implements Manager {
             weakHandlers.clear();
             messageHandlers.clear();
             thread = receiveThread;
-            receiveThread = null;
         }
         if (thread != null) {
             stopReceiveThread(thread);
